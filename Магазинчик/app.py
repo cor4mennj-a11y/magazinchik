@@ -21,7 +21,7 @@ from werkzeug.utils import secure_filename
 
 
 # =========================================================
-# НАСТРОЙКИ
+# SETTINGS
 # =========================================================
 
 app = Flask(__name__)
@@ -31,9 +31,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATABASE_URL = os.environ.get("DATABASE_URL")
 app.secret_key = os.environ.get("SECRET_KEY") or os.urandom(32).hex()
 
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+# Cloudflare Worker
+CLOUDFLARE_WORKER_URL = os.environ.get("CLOUDFLARE_WORKER_URL")
+SHOP_SECRET = os.environ.get("SHOP_SECRET")
 
-# Все получатели новых заказов
+# Recipients of new orders
 TELEGRAM_CHAT_IDS = [
     "958571482",
     "1417232861",
@@ -42,7 +44,6 @@ TELEGRAM_CHAT_IDS = [
 
 UPLOAD_FOLDER = os.path.join(BASE_DIR, "static", "uploads")
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-
 
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
 app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
@@ -56,12 +57,12 @@ ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
 
 
 # =========================================================
-# БАЗА ДАННЫХ
+# DATABASE
 # =========================================================
 
 def get_db():
     if not DATABASE_URL:
-        raise RuntimeError("В Render не задана переменная DATABASE_URL")
+        raise RuntimeError("DATABASE_URL is not configured")
 
     return psycopg.connect(
         DATABASE_URL,
@@ -69,7 +70,6 @@ def get_db():
         connect_timeout=15,
         sslmode="require",
     )
-
 
 
 def init_db():
@@ -109,8 +109,7 @@ def init_db():
                     status TEXT DEFAULT 'Новый',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
-           """)
-
+            """)
 
         conn.commit()
 
@@ -182,14 +181,14 @@ def init_db():
                 ))
                 conn.commit()
 
-        print("Supabase: база данных готова.")
+        print("Database is ready.")
 
     finally:
         conn.close()
 
 
 # =========================================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# HELPER FUNCTIONS
 # =========================================================
 
 def allowed_file(filename):
@@ -231,7 +230,7 @@ def delete_uploaded_file(image_path):
         if os.path.isfile(filepath):
             os.remove(filepath)
     except OSError as exc:
-        print("Ошибка удаления фото:", exc)
+        print("Image deletion error:", exc)
 
 
 @app.template_filter("from_json")
@@ -257,7 +256,7 @@ def render_admin_error(message, endpoint="admin_products"):
 
 
 # =========================================================
-# ГЛАВНАЯ СТРАНИЦА
+# HOME PAGE
 # =========================================================
 
 @app.route("/")
@@ -284,8 +283,8 @@ def robots_txt():
 
 
 # =========================================================
-# ОФОРМЛЕНИЕ ЗАКАЗА
-# ЦЕНЫ БЕРУТСЯ ТОЛЬКО ИЗ БАЗЫ ДАННЫХ
+# CREATE ORDER
+# PRICES ARE TAKEN ONLY FROM DATABASE
 # =========================================================
 
 @app.route("/send-order", methods=["POST"])
@@ -386,7 +385,7 @@ def send_order():
             price = Decimal(str(product["price"]))
 
             if not price.is_finite() or price < 0:
-                raise ValueError("Некорректная цена товара в базе данных.")
+                raise ValueError("Invalid product price in database.")
 
             line_total = price * quantity
             total += line_total
@@ -419,7 +418,7 @@ def send_order():
         if conn:
             conn.rollback()
 
-        print("Ошибка сохранения заказа:", repr(exc))
+        print("Order save error:", repr(exc))
 
         return jsonify({
             "success": False,
@@ -430,7 +429,7 @@ def send_order():
         if conn:
             conn.close()
 
-    # Формируем сообщение о заказе
+    # Build order message
     order_text = (
         f"🌸 НОВЫЙ ЗАКАЗ №{order_id}!\n\n"
         f"👤 Имя: {name}\n"
@@ -447,35 +446,43 @@ def send_order():
 
     order_text += f"\n💰 Итого: {total:g} ₽"
 
-    # Отправляем заказ каждому получателю
+    # Send order through Cloudflare Worker
     telegram_sent = False
     sent_count = 0
 
-    if TELEGRAM_BOT_TOKEN:
+    if CLOUDFLARE_WORKER_URL and SHOP_SECRET:
         for chat_id in TELEGRAM_CHAT_IDS:
             try:
                 response = requests.post(
-                    f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+                    CLOUDFLARE_WORKER_URL,
+                    headers={
+                        "X-Shop-Secret": SHOP_SECRET,
+                    },
                     json={
                         "chat_id": chat_id,
-                        "text": order_text,
+                        "message": order_text,
                     },
-                    timeout=10,
+                    timeout=20,
                 )
 
-                if response.ok:
+                result = response.json()
+
+                if response.ok and result.get("ok") is True:
                     sent_count += 1
                 else:
                     print(
-                        f"Telegram error for {chat_id}:",
-                        response.text
+                        f"Telegram Worker error for {chat_id}:",
+                        result,
                     )
 
-            except requests.RequestException as exc:
+            except (requests.RequestException, ValueError) as exc:
                 print(
-                    f"Telegram connection error for {chat_id}:",
-                    exc
+                    f"Telegram Worker connection error for {chat_id}:",
+                    exc,
                 )
+
+    else:
+        print("Telegram Worker URL or secret is missing.")
 
     telegram_sent = sent_count == len(TELEGRAM_CHAT_IDS)
 
@@ -494,7 +501,7 @@ def send_order():
 
 
 # =========================================================
-# ВХОД В АДМИНКУ
+# ADMIN LOGIN
 # =========================================================
 
 @app.route("/admin/login", methods=["GET", "POST"])
@@ -541,7 +548,7 @@ def admin_logout():
 
 
 # =========================================================
-# ГЛАВНАЯ АДМИНКИ И СТАТИСТИКА
+# ADMIN DASHBOARD AND STATISTICS
 # =========================================================
 
 @app.route("/admin")
@@ -629,7 +636,7 @@ def admin_panel():
 
 
 # =========================================================
-# ЗАКАЗЫ
+# ORDERS
 # =========================================================
 
 @app.route("/admin/orders")
@@ -676,7 +683,7 @@ def update_order_status(order_id):
 
 
 # =========================================================
-# СПИСОК ТОВАРОВ
+# PRODUCTS
 # =========================================================
 
 @app.route("/admin/products")
@@ -696,7 +703,7 @@ def admin_products():
 
 
 # =========================================================
-# ДОБАВЛЕНИЕ ТОВАРА
+# ADD PRODUCT
 # =========================================================
 
 @app.route("/admin/products/add", methods=["POST"])
@@ -746,7 +753,7 @@ def add_product():
 
 
 # =========================================================
-# РЕДАКТИРОВАНИЕ ТОВАРА
+# EDIT PRODUCT
 # =========================================================
 
 @app.route("/admin/products/<int:product_id>/edit", methods=["GET", "POST"])
@@ -831,7 +838,7 @@ def edit_product(product_id):
 
 
 # =========================================================
-# УДАЛЕНИЕ ТОВАРА
+# DELETE PRODUCT
 # =========================================================
 
 @app.route("/admin/products/<int:product_id>/delete", methods=["POST"])
@@ -861,7 +868,7 @@ def delete_product(product_id):
 
 
 # =========================================================
-# АДМИНИСТРАТОРЫ
+# ADMINISTRATORS
 # =========================================================
 
 @app.route("/admin/admins")
@@ -933,7 +940,7 @@ def delete_admin(admin_id):
 
 
 # =========================================================
-# ОШИБКИ И ПРОВЕРКА СЕРВЕРА
+# ERRORS AND HEALTH CHECK
 # =========================================================
 
 @app.errorhandler(413)
@@ -968,11 +975,8 @@ def health():
 
 
 # =========================================================
-# ЗАПУСК
+# STARTUP
 # =========================================================
-
-
-
 
 init_db()
 
