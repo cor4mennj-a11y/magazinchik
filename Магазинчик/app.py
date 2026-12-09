@@ -2,8 +2,10 @@
 import os
 import json
 import uuid
+import hashlib
+import hmac
 from functools import wraps
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 import psycopg
 import requests
@@ -35,12 +37,24 @@ app.secret_key = os.environ.get("SECRET_KEY") or os.urandom(32).hex()
 CLOUDFLARE_WORKER_URL = os.environ.get("CLOUDFLARE_WORKER_URL")
 SHOP_SECRET = os.environ.get("SHOP_SECRET")
 
-# Recipients of new orders
 TELEGRAM_CHAT_IDS = [
     "958571482",
     "1417232861",
     "507493831",
 ]
+
+# T-Bank
+TBANK_TERMINAL_KEY = os.environ.get("TBANK_TERMINAL_KEY")
+TBANK_PASSWORD = os.environ.get("TBANK_PASSWORD")
+TBANK_API_TOKEN = os.environ.get("TBANK_API_TOKEN")
+
+TBANK_API_URL = "https://securepay.tinkoff.ru/v2/Init"
+TBANK_NOTIFICATION_URL = os.environ.get(
+    "TBANK_NOTIFICATION_URL",
+    "https://agflowers.duckdns.org/tbank/notification"
+)
+TBANK_SUCCESS_URL = "https://agflowers.duckdns.org/payment/success"
+TBANK_FAIL_URL = "https://agflowers.duckdns.org/payment/fail"
 
 UPLOAD_FOLDER = os.path.join(BASE_DIR, "static", "uploads")
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
@@ -109,6 +123,24 @@ def init_db():
                     status TEXT DEFAULT 'Новый',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
+            """)
+
+            # Payment fields for existing and new databases
+            cur.execute("""
+                ALTER TABLE orders
+                ADD COLUMN IF NOT EXISTS payment_id TEXT
+            """)
+            cur.execute("""
+                ALTER TABLE orders
+                ADD COLUMN IF NOT EXISTS payment_url TEXT
+            """)
+            cur.execute("""
+                ALTER TABLE orders
+                ADD COLUMN IF NOT EXISTS payment_status TEXT
+            """)
+            cur.execute("""
+                ALTER TABLE orders
+                ADD COLUMN IF NOT EXISTS paid_at TIMESTAMP
             """)
 
         conn.commit()
@@ -188,6 +220,187 @@ def init_db():
 
 
 # =========================================================
+# TELEGRAM
+# =========================================================
+
+def send_telegram_message(message):
+    if not CLOUDFLARE_WORKER_URL or not SHOP_SECRET:
+        print("Telegram Worker URL or secret is missing.")
+        return 0
+
+    sent_count = 0
+
+    for chat_id in TELEGRAM_CHAT_IDS:
+        try:
+            response = requests.post(
+                CLOUDFLARE_WORKER_URL,
+                headers={"X-Shop-Secret": SHOP_SECRET},
+                json={
+                    "chat_id": chat_id,
+                    "message": message,
+                },
+                timeout=20,
+            )
+
+            result = response.json()
+
+            if response.ok and result.get("ok") is True:
+                sent_count += 1
+            else:
+                print(
+                    f"Telegram Worker error for {chat_id}:",
+                    result,
+                )
+
+        except (requests.RequestException, ValueError) as exc:
+            print(
+                f"Telegram connection error for {chat_id}:",
+                exc,
+            )
+
+    return sent_count
+
+
+# =========================================================
+# T-BANK SIGNATURE
+# =========================================================
+
+def tbank_token(data):
+    """
+    Classic T-Bank signature:
+    - top-level scalar fields only
+    - exclude Token
+    - add Password
+    - sort keys
+    - concatenate values
+    - SHA-256
+    """
+
+    if not TBANK_PASSWORD:
+        raise RuntimeError("TBANK_PASSWORD is not configured")
+
+    values = {}
+
+    for key, value in data.items():
+        if key == "Token":
+            continue
+
+        if isinstance(value, (dict, list, tuple)):
+            continue
+
+        if value is None:
+            continue
+
+        values[key] = value
+
+    values["Password"] = TBANK_PASSWORD
+
+    source = "".join(
+        str(values[key])
+        for key in sorted(values.keys())
+    )
+
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+def verify_tbank_notification(data):
+    if not isinstance(data, dict):
+        return False
+
+    received_token = data.get("Token")
+
+    if not received_token:
+        return False
+
+    try:
+        expected_token = tbank_token(data)
+        return hmac.compare_digest(
+            str(received_token).lower(),
+            expected_token.lower(),
+        )
+    except Exception as exc:
+        print("T-Bank signature verification error:", repr(exc))
+        return False
+
+
+# =========================================================
+# CREATE T-BANK PAYMENT
+# =========================================================
+
+def create_tbank_payment(order_id, amount):
+    if not TBANK_TERMINAL_KEY:
+        raise RuntimeError("TBANK_TERMINAL_KEY is not configured")
+
+    if not TBANK_PASSWORD:
+        raise RuntimeError("TBANK_PASSWORD is not configured")
+
+    amount_decimal = Decimal(str(amount))
+
+    amount_kopecks = int(
+        (amount_decimal * 100).quantize(
+            Decimal("1"),
+            rounding=ROUND_HALF_UP,
+        )
+    )
+
+    if amount_kopecks <= 0:
+        raise ValueError("Payment amount must be greater than zero")
+
+    payload = {
+        "TerminalKey": TBANK_TERMINAL_KEY,
+        "Amount": amount_kopecks,
+        "OrderId": str(order_id),
+        "Description": f"Оплата заказа AGFLOWERS №{order_id}",
+        "PayType": "O",
+        "Language": "ru",
+        "NotificationURL": TBANK_NOTIFICATION_URL,
+        "SuccessURL": TBANK_SUCCESS_URL,
+        "FailURL": TBANK_FAIL_URL,
+    }
+
+    payload["Token"] = tbank_token(payload)
+
+    headers = {
+        "Content-Type": "application/json",
+    }
+
+    # If a Bearer API Token is configured, send it as well.
+    if TBANK_API_TOKEN:
+        headers["Authorization"] = f"Bearer {TBANK_API_TOKEN}"
+
+    response = requests.post(
+        TBANK_API_URL,
+        json=payload,
+        headers=headers,
+        timeout=30,
+    )
+
+    response.raise_for_status()
+
+    result = response.json()
+
+    if result.get("Success") is not True:
+        raise RuntimeError(
+            "T-Bank payment initialization failed: "
+            + str(result.get("Message") or result.get("Details") or result)
+        )
+
+    payment_url = result.get("PaymentURL")
+    payment_id = result.get("PaymentId")
+
+    if not payment_url or not payment_id:
+        raise RuntimeError(
+            "T-Bank response does not contain PaymentURL or PaymentId"
+        )
+
+    return {
+        "payment_id": str(payment_id),
+        "payment_url": payment_url,
+        "status": str(result.get("Status") or "NEW"),
+    }
+
+
+# =========================================================
 # HELPER FUNCTIONS
 # =========================================================
 
@@ -255,6 +468,65 @@ def render_admin_error(message, endpoint="admin_products"):
     return redirect(url_for(endpoint))
 
 
+def payment_page(title, message):
+    html = f"""
+    <!DOCTYPE html>
+    <html lang="ru">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>{title} | AGFLOWERS</title>
+        <style>
+            body {{
+                margin: 0;
+                padding: 24px;
+                min-height: 100vh;
+                box-sizing: border-box;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                background: #fff7fb;
+                color: #333;
+                font-family: Arial, sans-serif;
+                text-align: center;
+            }}
+            .card {{
+                max-width: 480px;
+                width: 100%;
+                padding: 35px 25px;
+                box-sizing: border-box;
+                background: white;
+                border-radius: 22px;
+                box-shadow: 0 10px 40px rgba(0,0,0,.07);
+            }}
+            h1 {{ color: #36bdb4; }}
+            p {{ line-height: 1.6; }}
+            a {{
+                display: inline-block;
+                margin-top: 18px;
+                padding: 13px 24px;
+                color: white;
+                background: #36bdb4;
+                border-radius: 12px;
+                text-decoration: none;
+            }}
+        </style>
+    </head>
+    <body>
+        <div class="card">
+            <h1>{title}</h1>
+            <p>{message}</p>
+            <a href="/">Вернуться в магазин</a>
+        </div>
+    </body>
+    </html>
+    """
+
+    response = make_response(html)
+    response.mimetype = "text/html"
+    return response
+
+
 # =========================================================
 # HOME PAGE
 # =========================================================
@@ -283,8 +555,7 @@ def robots_txt():
 
 
 # =========================================================
-# CREATE ORDER
-# PRICES ARE TAKEN ONLY FROM DATABASE
+# CREATE ORDER AND PAYMENT
 # =========================================================
 
 @app.route("/send-order", methods=["POST"])
@@ -353,7 +624,6 @@ def send_order():
             }), 400
 
     product_ids = list(quantities.keys())
-
     conn = None
 
     try:
@@ -397,10 +667,16 @@ def send_order():
                 "price": float(price),
             })
 
+        if total <= 0:
+            return jsonify({
+                "success": False,
+                "error": "Сумма заказа должна быть больше нуля.",
+            }), 400
+
         result = conn.execute("""
             INSERT INTO orders
-            (name, phone, address, items, total, status)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            (name, phone, address, items, total, status, payment_status)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             RETURNING id
         """, (
             name,
@@ -409,6 +685,7 @@ def send_order():
             json.dumps(clean_items, ensure_ascii=False),
             total,
             "Новый",
+            "CREATING",
         )).fetchone()
 
         order_id = result["id"]
@@ -429,9 +706,55 @@ def send_order():
         if conn:
             conn.close()
 
-    # Build order message
+    # Create payment after saving the order
+    try:
+        payment = create_tbank_payment(order_id, total)
+
+        conn = get_db()
+        try:
+            conn.execute("""
+                UPDATE orders
+                SET payment_id = %s,
+                    payment_url = %s,
+                    payment_status = %s
+                WHERE id = %s
+            """, (
+                payment["payment_id"],
+                payment["payment_url"],
+                payment["status"],
+                order_id,
+            ))
+            conn.commit()
+        finally:
+            conn.close()
+
+    except Exception as exc:
+        print("T-Bank payment creation error:", repr(exc))
+
+        conn = get_db()
+        try:
+            conn.execute("""
+                UPDATE orders
+                SET payment_status = 'FAILED'
+                WHERE id = %s
+            """, (order_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        return jsonify({
+            "success": False,
+            "order_id": order_id,
+            "error": (
+                "Заказ сохранён, но не удалось создать ссылку на оплату. "
+                "Попробуйте оформить заказ позже или свяжитесь с магазином."
+            ),
+        }), 502
+
+    # Telegram notification about the new unpaid order
     order_text = (
-        f"🌸 НОВЫЙ ЗАКАЗ №{order_id}!\n\n"
+        f"🌸 НОВЫЙ ЗАКАЗ №{order_id}\n"
+        f"⏳ ОЖИДАЕТ ОПЛАТЫ\n\n"
         f"👤 Имя: {name}\n"
         f"📞 Телефон: {phone}\n"
         f"📍 Адрес: {address}\n\n"
@@ -446,58 +769,150 @@ def send_order():
 
     order_text += f"\n💰 Итого: {total:g} ₽"
 
-    # Send order through Cloudflare Worker
-    telegram_sent = False
-    sent_count = 0
-
-    if CLOUDFLARE_WORKER_URL and SHOP_SECRET:
-        for chat_id in TELEGRAM_CHAT_IDS:
-            try:
-                response = requests.post(
-                    CLOUDFLARE_WORKER_URL,
-                    headers={
-                        "X-Shop-Secret": SHOP_SECRET,
-                    },
-                    json={
-                        "chat_id": chat_id,
-                        "message": order_text,
-                    },
-                    timeout=20,
-                )
-
-                result = response.json()
-
-                if response.ok and result.get("ok") is True:
-                    sent_count += 1
-                else:
-                    print(
-                        f"Telegram Worker error for {chat_id}:",
-                        result,
-                    )
-
-            except (requests.RequestException, ValueError) as exc:
-                print(
-                    f"Telegram Worker connection error for {chat_id}:",
-                    exc,
-                )
-
-    else:
-        print("Telegram Worker URL or secret is missing.")
-
-    telegram_sent = sent_count == len(TELEGRAM_CHAT_IDS)
-
-    if not telegram_sent:
-        print(
-            f"Telegram: отправлено {sent_count} из "
-            f"{len(TELEGRAM_CHAT_IDS)} сообщений."
-        )
+    telegram_sent = (
+        send_telegram_message(order_text) == len(TELEGRAM_CHAT_IDS)
+    )
 
     return jsonify({
         "success": True,
         "order_id": order_id,
+        "payment_url": payment["payment_url"],
         "telegram_sent": telegram_sent,
-        "message": "Заказ сохранён",
+        "message": "Заказ создан. Перенаправляем на оплату.",
     })
+
+
+# =========================================================
+# T-BANK NOTIFICATION
+# =========================================================
+
+@app.route("/tbank/notification", methods=["POST"])
+def tbank_notification():
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        data = request.form.to_dict()
+
+    if not isinstance(data, dict) or not data:
+        return "Invalid notification", 400
+
+    if not verify_tbank_notification(data):
+        print("T-Bank notification: invalid signature")
+        return "Invalid signature", 403
+
+    terminal_key = str(data.get("TerminalKey", ""))
+    if terminal_key != str(TBANK_TERMINAL_KEY or ""):
+        print("T-Bank notification: wrong terminal")
+        return "Wrong terminal", 403
+
+    payment_id = str(data.get("PaymentId", ""))
+    order_id = str(data.get("OrderId", ""))
+    status = str(data.get("Status", ""))
+    success = data.get("Success")
+
+    if not payment_id or not order_id:
+        return "Missing payment information", 400
+
+    conn = get_db()
+
+    try:
+        order = conn.execute("""
+            SELECT id, total, payment_id, payment_status
+            FROM orders
+            WHERE id = %s
+            FOR UPDATE
+        """, (order_id,)).fetchone()
+
+        if not order:
+            conn.rollback()
+            return "Order not found", 404
+
+        if str(order["payment_id"] or "") != payment_id:
+            conn.rollback()
+            return "Payment does not match order", 400
+
+        try:
+            expected_amount = int(
+                (
+                    Decimal(str(order["total"])) * 100
+                ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            )
+            received_amount = int(data.get("Amount"))
+        except (ValueError, TypeError, InvalidOperation):
+            conn.rollback()
+            return "Invalid amount", 400
+
+        if expected_amount != received_amount:
+            conn.rollback()
+            return "Amount mismatch", 400
+
+        # Only a verified successful CONFIRMED notification marks paid.
+        if success is True and status == "CONFIRMED":
+            already_paid = order["payment_status"] == "CONFIRMED"
+
+            conn.execute("""
+                UPDATE orders
+                SET payment_status = 'CONFIRMED',
+                    paid_at = COALESCE(paid_at, CURRENT_TIMESTAMP)
+                WHERE id = %s
+            """, (order_id,))
+
+            conn.commit()
+
+            if not already_paid:
+                message = (
+                    f"✅ ОПЛАТА ПОДТВЕРЖДЕНА!\n\n"
+                    f"🌸 Заказ №{order_id}\n"
+                    f"💰 Сумма: {Decimal(str(order['total'])):g} ₽\n"
+                    f"💳 Payment ID: {payment_id}"
+                )
+                send_telegram_message(message)
+
+        else:
+            # Do not overwrite a previously confirmed payment.
+            if order["payment_status"] != "CONFIRMED":
+                conn.execute("""
+                    UPDATE orders
+                    SET payment_status = %s
+                    WHERE id = %s
+                """, (status or "UNKNOWN", order_id))
+                conn.commit()
+            else:
+                conn.commit()
+
+    except Exception as exc:
+        conn.rollback()
+        print("T-Bank notification processing error:", repr(exc))
+        return "Processing error", 500
+
+    finally:
+        conn.close()
+
+    return "OK", 200
+
+
+# =========================================================
+# PAYMENT RETURN PAGES
+# These pages do not confirm payment.
+# Only the verified bank notification does that.
+# =========================================================
+
+@app.route("/payment/success")
+def payment_success():
+    return payment_page(
+        "Спасибо за заказ!",
+        "Банк вернул вас после оплаты. Мы проверяем поступление платежа. "
+        "Подтверждение оплаты появится после получения уведомления от Т-Банка.",
+    )
+
+
+@app.route("/payment/fail")
+def payment_fail():
+    return payment_page(
+        "Оплата не завершена",
+        "Платёж не был завершён. Если деньги были списаны, "
+        "дождитесь проверки банка и свяжитесь с магазином.",
+    )
 
 
 # =========================================================
@@ -586,6 +1001,10 @@ def admin_panel():
             FROM orders
             WHERE created_at::date = CURRENT_DATE
               AND COALESCE(status, '') <> 'Отменён'
+              AND (
+                  payment_status = 'CONFIRMED'
+                  OR payment_status IS NULL
+              )
         """).fetchone()["total"]
 
         month_orders = conn.execute("""
@@ -601,6 +1020,10 @@ def admin_panel():
             WHERE date_trunc('month', created_at)
                 = date_trunc('month', CURRENT_TIMESTAMP)
               AND COALESCE(status, '') <> 'Отменён'
+              AND (
+                  payment_status = 'CONFIRMED'
+                  OR payment_status IS NULL
+              )
         """).fetchone()["total"]
 
         revenue = conn.execute("""
@@ -609,6 +1032,10 @@ def admin_panel():
                 COUNT(*) AS count
             FROM orders
             WHERE COALESCE(status, '') <> 'Отменён'
+              AND (
+                  payment_status = 'CONFIRMED'
+                  OR payment_status IS NULL
+              )
         """).fetchone()
 
         total_revenue = revenue["total"]
